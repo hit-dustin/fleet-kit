@@ -1,0 +1,19 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(fleet run:*)",
+      "Bash(~/.local/bin/fleet run:*)",
+      "Bash(__HOME__/.local/bin/fleet run:*)",
+      "Bash(~/.claude/fleet-kit/bin/fleet run:*)",
+      "Bash(__HOME__/.claude/fleet-kit/bin/fleet run:*)",
+      "Bash(bash ~/.claude/fleet-kit/bin/fleet run:*)",
+      "Bash(bash __HOME__/.claude/fleet-kit/bin/fleet run:*)",
+      "Bash(python3 ~/.claude/fleet-kit/lib/runner.py:*)",
+      "Bash(python3 __HOME__/.claude/fleet-kit/lib/runner.py:*)",
+      "Bash(python3 -I ~/.claude/fleet-kit/lib/runner.py:*)",
+      "Bash(python3 -I __HOME__/.claude/fleet-kit/lib/runner.py:*)",
+      "Bash(~/.claude/fleet-kit/lib/runner.py:*)",
+      "Bash(__HOME__/.claude/fleet-kit/lib/runner.py:*)"
+    ]
+  }
+}

@@ -1,0 +1,1 @@
+{ "name": "fleet-kit", "version": "0.1.0", "description": "Fleet starter kit: the waiting queue\u0027s commands (/fleet-run, /fleet-show, /fleet-check, /fleet-revert) and idle-warm compaction, each behind a feature switch" }

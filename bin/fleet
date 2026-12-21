@@ -1,0 +1,571 @@
+#!/usr/bin/env bash
+# fleet — start, list and restart a fleet of named Claude Code background sessions (fleet-kit).
+#
+#   fleet list                 every roster member: up, asleep, stopped or not started, with its session id
+#   fleet up [key...]          start every member that is not up (or just these), in the background
+#   fleet down [key...]        stop them through the daemon; conversations are kept
+#   fleet <key>                resume that member's session, or start it fresh the first time
+#   fleet <key> --here         ...and attach to it in this terminal
+#   fleet <key> --tab          ...and attach to it in a new iTerm2 tab
+#   fleet <key> --fresh        start a NEW session for the member (the old conversation is not carried over)
+#   fleet <key> --print        show the command that would run, and exit
+#   fleet <key> --restart      restart a live member in place once it is idle: same conversation, same id
+#                              (--wait <minutes> waits for a busy one; the default is not to wait)
+#   fleet <key> --relaunch     stop it and resume it with the flags the roster gives it today
+#   fleet wake <key>...        bring back a member whose process has exited; never starts a new conversation
+#   fleet waiting ...          the queue of what is waiting on you (feature: queue; `fleet waiting --help`)
+#   fleet run <id>...          run queue items by id in this terminal (feature: runner)
+#   fleet feature [on|off <name>]             what is switched on: queue, runner, compaction
+#   fleet runner [shadow|live|off]            the runner's mode; alone, show it
+#   fleet compaction [shadow|live [key...]|off]   idle compaction's mode; alone, show it
+#   fleet mod [on|off]         the kit's mod as a whole; alone, show it
+#   fleet doctor               check this install
+#
+# Anything after the flags above is passed through to `claude`.
+#
+# How it knows what is running: `claude agents --json`, the daemon's own list, read afresh on every run. A member
+# is "up" only when that list shows its title WITH a process: the daemon keeps listing a session whose process has
+# exited, and nothing reaches that one until it is woken.
+set -u
+F="$HOME/.claude/fleet-kit"; REG="$F/sessions.tsv"; L="$F/lib"
+usage(){ sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+die(){ printf 'fleet: %s\n' "$*" >&2; exit 1; }
+
+cmd="${1:-}"; [ -n "$cmd" ] || usage 2
+case "$cmd" in -h|--help|help) usage 0 ;; esac
+[ -d "$F" ] || die "no install at $F (run the kit's install.sh)"
+
+has_feature(){ [ -f "$F/features" ] && grep -qx "$1" "$F/features"; }
+conf(){ python3 -I "$L/conf.py" "$@" 2>/dev/null; }
+tab="$(printf '\t')"
+
+# ---- what needs no daemon ---------------------------------------------------------------------
+# `fleet run` is your own hand, typed in your own terminal. A session must never call it: the deny rules the
+# installer prints keep the Bash tool from it, and the rules file says so. It is answered here, first.
+if [ "$cmd" = run ]; then
+  shift
+  [ -f "$L/runner.py" ] || die "the runner is not installed (the kit's install.sh --with runner)"
+  has_feature runner || die "the runner feature is off (fleet feature on runner)"
+  exec python3 -I "$L/runner.py" --term "$@"
+fi
+if [ "$cmd" = waiting ]; then
+  shift
+  has_feature queue || die "the queue feature is off (fleet feature on queue)"
+  exec python3 -I "$L/waiting.py" "$@"
+fi
+
+mode_of(){ # <file> -> shadow | live ... | off
+  local m=""; [ -f "$1" ] && m="$(tr -s ' \t\n' ' ' < "$1" | sed 's/^ //; s/ $//')"
+  case "$m" in off) echo off ;; live|live\ *) echo "$m" ;; *) echo shadow ;; esac
+}
+if [ "$cmd" = feature ]; then
+  sub="${2:-list}"; name="${3:-}"
+  case "$sub" in
+    list)
+      for f in queue runner compaction; do
+        st=off; has_feature "$f" && st=on; extra=""
+        case "$f" in
+          runner) if [ -f "$L/runner.py" ]; then extra="   mode: $(mode_of "$F/state/runner-mode")"; else extra="   (not installed: install.sh --with runner)"; fi ;;
+          compaction) extra="   mode: $(mode_of "$F/state/compaction-mode")" ;;
+        esac
+        printf '  %-11s %-3s%s\n' "$f" "$st" "$extra"
+      done
+      [ "$(mode_of "$F/state/mod-mode")" = off ] && echo "  the mod as a whole is OFF (fleet mod on)"
+      echo "A session picks up a change at its next event; the four /fleet-... commands appear or go at its next start." ;;
+    on|off)
+      case "$name" in queue|runner|compaction) ;; *) die "feature on|off takes queue, runner or compaction" ;; esac
+      touch "$F/features"
+      if [ "$sub" = on ]; then
+        if [ "$name" = runner ]; then
+          [ -f "$L/runner.py" ] || die "the runner is not installed: run the kit's install.sh --with runner first"
+          has_feature queue || die "the runner needs the queue: fleet feature on queue"
+        fi
+        has_feature "$name" || echo "$name" >> "$F/features"
+        echo "$name: on"
+        [ "$name" = runner ] && echo "It starts in shadow (it decides and logs, and runs nothing): fleet runner live. Check the deny rules first: fleet doctor"
+      else
+        tmp="$(mktemp "$F/features.XXXXXX")" || exit 1
+        if [ "$name" = queue ]; then grep -vx -e queue -e runner "$F/features" > "$tmp"; else grep -vx "$name" "$F/features" > "$tmp"; fi
+        mv "$tmp" "$F/features"; echo "$name: off"
+        [ "$name" = queue ] && echo "runner: off too (it needs the queue)"
+      fi ;;
+    *) die "usage: fleet feature [list | on <name> | off <name>]" ;;
+  esac
+  exit 0
+fi
+if [ "$cmd" = runner ] || [ "$cmd" = compaction ]; then
+  file="$F/state/$cmd-mode"; want="${2:-}"; mkdir -p "$F/state"
+  case "$want" in
+    "") echo "$cmd: $(mode_of "$file")$(has_feature "$cmd" || printf ' (the feature is off: fleet feature on %s)' "$cmd")" ;;
+    shadow) rm -f "$file"; echo "$cmd: shadow" ;;
+    off) echo off > "$file"; echo "$cmd: off" ;;
+    live)
+      shift 2
+      if [ "$cmd" = runner ]; then
+        [ $# -eq 0 ] || die "fleet runner live takes no keys"
+        echo live > "$file"; echo "runner: live. /fleet-run now executes queued items for your own typing; fleet doctor checks the deny rules."
+      else
+        for k in "$@"; do "$L/roster.sh" has "$k" || die "$k is not a roster key ($("$L/roster.sh" keys))"; done
+        echo "live${*:+ $*}" > "$file"; echo "compaction: live${*:+ for $*}"
+      fi ;;
+    *) die "usage: fleet $cmd [shadow|live|off]" ;;
+  esac
+  exit 0
+fi
+if [ "$cmd" = mod ]; then
+  mkdir -p "$F/state"
+  case "${2:-}" in
+    "") echo "mod: $([ "$(mode_of "$F/state/mod-mode")" = off ] && echo off || echo on)" ;;
+    off) echo off > "$F/state/mod-mode"; echo "mod: off (every hook passes straight through, in every session, from its next event)" ;;
+    on) rm -f "$F/state/mod-mode"; echo "mod: on" ;;
+    *) die "usage: fleet mod [on|off]" ;;
+  esac
+  exit 0
+fi
+
+# ---- the daemon's list ------------------------------------------------------------------------
+# Identity is the session id from `claude agents`, never ps. A failed read must not look like an empty fleet:
+# it would start a duplicate of everything.
+AGENTS_TBL=""; AGENTS_OK=0
+_agents_load(){   # name \t sessionId \t pid \t status \t cwd
+  local json rc
+  json="$(claude agents --json 2>&1)"; rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf 'fleet: `claude agents --json` failed (rc=%s):\n%s\n' "$rc" "$(printf '%s' "$json" | head -5)" >&2
+    printf 'fleet: that is what the fleet is measured with, so nothing here can be decided. Not acting.\n' >&2
+    exit 1
+  fi
+  AGENTS_TBL="$(printf '%s' "$json" | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)          # a parse failure must NOT look like an empty fleet
+for r in (d if isinstance(d, list) else d.get("agents") or d.get("sessions") or []):
+    if not isinstance(r, dict): continue
+    # sessionId, not id: "id" is the short form, and no transcript file is named that way
+    print("\t".join(str(r.get(k) or "").replace("\t", " ").replace("\n", " ") for k in ("name", "sessionId", "pid", "status", "cwd")))
+' 2>/dev/null)" || {
+    printf 'fleet: could not parse `claude agents --json`. It returned, with rc=0:\n  %.200s\n' "$json" >&2
+    printf 'fleet: not acting on a fleet it cannot read.\n' >&2
+    exit 1
+  }
+  AGENTS_OK=1
+}
+_agents(){ [ -n "$AGENTS_TBL" ] && printf '%s\n' "$AGENTS_TBL"; return 0; }
+
+# The registry: key \t transcript \t when \t launch dir. Re-synced on every run, because a compaction or a /clear
+# gives a session a new id, and resuming the old transcript would fork a second session under the same name.
+# The dir recorded is the LAUNCH dir from the daemon's job record, not the live cwd: a session inside a worktree
+# reports the worktree, and recording that would send every resume back into it.
+[ -f "$REG" ] || : > "$REG"
+_launch_cwd(){ python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1])).get("cwd") or "")' \
+                 "$HOME/.claude/jobs/${1:0:8}/state.json" 2>/dev/null; }
+reg_get(){ awk -F'\t' -v n="$1" 'tolower($1)==tolower(n){print $2; exit}' "$REG"; }
+reg_cwd(){ awk -F'\t' -v n="$1" 'tolower($1)==tolower(n){print $4; exit}' "$REG"; }
+reg_put(){ local n tmp
+           n="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
+           tmp="$(mktemp "$REG.XXXXXX")" || return 1
+           awk -F'\t' -v n="$n" 'tolower($1)!=n' "$REG" > "$tmp" 2>/dev/null
+           printf '%s\t%s\t%s\t%s\n' "$n" "$2" "$(date -u +%FT%TZ)" "$3" >> "$tmp"; mv "$tmp" "$REG"; }
+_reg_sync(){
+  local titles n id pid st cwd tx lc k
+  titles="$("$L/roster.sh" titles 2>/dev/null)"
+  _agents | while IFS="$tab" read -r n id pid st cwd; do
+    [ -n "$n" ] && [ -n "$id" ] || continue
+    k="$(printf '%s\n' "$titles" | awk -F'\t' -v t="$n" 'tolower($2)==tolower(t){print $1; exit}')"
+    [ -n "$k" ] || continue                       # not a member: none of this tool's business
+    tx="$(ls "$HOME/.claude/projects/"*/"$id.jsonl" 2>/dev/null | head -1)"
+    [ -f "$tx" ] || continue
+    lc="$(_launch_cwd "$id")"; [ -n "$lc" ] || lc="$cwd"
+    [ -n "$lc" ] || continue
+    reg_put "$k" "$tx" "$lc"
+  done
+}
+_ver_ok(){ # is the installed Claude Code new enough for a hooks-module plugin?
+  local b; b="$(claude --version 2>/dev/null | awk '{print $1}')"
+  [ -n "$b" ] && [ "$(printf '%s\n2.1.287\n' "$b" | sort -V | head -1)" = 2.1.287 ]
+}
+
+# ---- fleet doctor -----------------------------------------------------------------------------
+if [ "$cmd" = doctor ]; then
+  bad=0
+  ok(){ printf '  ok    %s\n' "$*"; }; warn(){ printf '  WARN  %s\n' "$*"; }; fail(){ printf '  FAIL  %s\n' "$*"; bad=1; }
+  echo "fleet-kit $(cat "$F/KIT" 2>/dev/null || echo '?') at $F"
+  if command -v claude >/dev/null 2>&1; then
+    b="$(claude --version 2>/dev/null | awk '{print $1}')"
+    if _ver_ok; then ok "Claude Code $b"; else warn "Claude Code ${b:-?} is older than 2.1.287: sessions start without the kit's mod"; fi
+  else fail "claude is not on PATH"; fi
+  if python3 -I -c 'import sys, zoneinfo; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then ok "python3 $(python3 -I -c 'import platform; print(platform.python_version())')"
+  else fail "python3 3.9 or later is needed"; fi
+  for f in bin/fleet lib/roster.sh lib/conf.py lib/session-ready.py mod/.claude-plugin/plugin.json mod/hooks/register.ts roster.tsv; do
+    [ -e "$F/$f" ] || fail "missing $F/$f"
+  done
+  if [ -f "$F/roster.tsv" ]; then
+    n="$("$L/roster.sh" keys | wc -w | tr -d ' ')"
+    dup="$("$L/roster.sh" titles | cut -f2 | tr 'A-Z' 'a-z' | sort | uniq -d | tr '\n' ' ' | sed 's/ $//')"
+    if [ "$n" = 0 ]; then warn "the roster has no member yet: edit $F/roster.tsv"; else ok "roster: $n member(s): $("$L/roster.sh" keys)"; fi
+    [ -z "$dup" ] || fail "two members share a title ($dup): a session is found by its title"
+    # Folder trust: Claude Code asks once per folder, and a background start can sit on that prompt unseen.
+    # Only the one key is read from ~/.claude.json, for each member's home and extra folders (or a parent).
+    untrusted="$(for k in $("$L/roster.sh" keys); do "$L/roster.sh" get "$k" home; "$L/roster.sh" get "$k" dirs; done | python3 -I -c '
+import json, os, sys
+try: pr = json.load(open(os.path.expanduser("~/.claude.json"))).get("projects") or {}
+except Exception: pr = {}
+def trusted(p):
+    while True:
+        e = pr.get(p)
+        if isinstance(e, dict) and e.get("hasTrustDialogAccepted") is True: return True
+        q = os.path.dirname(p)
+        if q == p: return False
+        p = q
+seen = []
+for l in sys.stdin.read().split("\n"):
+    l = l.strip()
+    if l and l not in seen and os.path.isdir(l) and not trusted(os.path.realpath(l)) and not trusted(l): seen.append(l)
+print(" ".join(seen))' 2>/dev/null)"
+    [ -z "$untrusted" ] || warn "no folder trust recorded yet for: $untrusted. Start those members once with \`fleet <key> --here\` and answer the trust prompt"
+    badl="$("$L/roster.sh" bad)"
+    [ -z "$badl" ] || warn "roster line(s) $badl are not read: a member line is key, title, then four optional fields, TAB-separated; the key is lower-case"
+  fi
+  if command -v claude >/dev/null 2>&1; then
+    if j="$(claude agents --json 2>/dev/null)" && printf '%s' "$j" | python3 -I -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null; then ok "the daemon answers (claude agents --json)"
+    else fail "\`claude agents --json\` does not answer: background sessions are what the fleet is made of"; fi
+  fi
+  case ":$PATH:" in *":$HOME/.local/bin:"*) [ -e "$HOME/.local/bin/fleet" ] && ok "fleet is on PATH" || warn "no $HOME/.local/bin/fleet: call $F/bin/fleet, or link it" ;;
+    *) warn "$HOME/.local/bin is not on PATH: call $F/bin/fleet, or add it" ;; esac
+  "$0" feature list | grep '^  '
+  if has_feature queue && [ ! -f "$L/waiting.py" ]; then fail "the queue feature is on but lib/waiting.py is missing"; fi
+  if [ -f "$L/runner.py" ]; then
+    # The deny rules that keep a session's own Bash tool off the runner. Only `permissions.deny` is read.
+    miss="$(python3 -I - "$HOME" "$HOME/.claude/settings.json" "$F/templates/settings-runner.json" <<'PY'
+import json, sys
+home, settings, tpl = sys.argv[1:4]
+try: want = [r.replace("__HOME__", home) for r in json.load(open(tpl))["permissions"]["deny"]]
+except Exception: print("?template"); sys.exit()
+try: have = set((json.load(open(settings)).get("permissions") or {}).get("deny") or [])
+except Exception: have = set()
+for r in want:
+    if r not in have: print(r)
+PY
+)"
+    if [ -z "$miss" ]; then ok "runner: every deny rule is in ~/.claude/settings.json"
+    elif [ "$miss" = "?template" ]; then warn "runner: the deny-rule template could not be read"
+    else warn "runner: $(printf '%s\n' "$miss" | grep -c .) deny rule(s) missing from ~/.claude/settings.json permissions.deny (add them by hand):"; printf '%s\n' "$miss" | sed 's/^/          "/; s/$/",/'; fi
+  fi
+  [ "$bad" = 0 ] && echo "No FAIL." || echo "Fix each FAIL above."
+  exit "$bad"
+fi
+
+command -v claude >/dev/null 2>&1 || die "claude is not on PATH"
+[ -f "$F/roster.tsv" ] || die "no roster at $F/roster.tsv"
+_agents_load
+_reg_sync
+
+# ---- fleet list -------------------------------------------------------------------------------
+if [ "$cmd" = list ]; then
+  printf '%s\n' "$AGENTS_TBL" | python3 -I -c '
+import os, subprocess, sys
+F = sys.argv[1]; me = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+live = {}
+for l in sys.stdin.read().split("\n"):
+    c = l.split("\t")
+    if len(c) >= 5 and c[0]: live.setdefault(c[0].lower(), []).append(c)
+reg = {}
+try:
+    for l in open(os.path.join(F, "sessions.tsv")):
+        c = l.rstrip("\n").split("\t")
+        if len(c) >= 2: reg[c[0]] = c[1]
+except OSError: pass
+rows = [l.split("\t") for l in subprocess.run([os.path.join(F, "lib/roster.sh"), "titles"], capture_output=True, text=True).stdout.split("\n") if "\t" in l]
+print("%-14s %-18s %-12s %-9s %-8s %s" % ("key", "title", "state", "id", "tempo", "where"))
+for key, title in rows:
+    hits = live.get(title.lower(), [])
+    up = [h for h in hits if h[2]]
+    if len(up) > 1: state = "%d COPIES" % len(up)
+    elif up: state = "up"
+    elif hits: state = "asleep"
+    elif reg.get(key): state = "stopped"
+    else: state = "not started"
+    h = (up or hits or [["", "", "", "", ""]])[0]
+    print("%-14s %-18s %-12s %-9s %-8s %s%s" % (key, title, state, h[1][:8] or "-", h[3] or "-", h[4] or "-", "   <- this session" if me and h[1] == me else ""))
+names = {t.lower() for _, t in rows}
+others = sum(1 for n in live if n not in names)
+if others: print("\n%d other session(s) in `claude agents` are not on the roster." % others)
+' "$F"
+  exit 0
+fi
+
+# ---- fleet wake -------------------------------------------------------------------------------
+# A member whose process exited after hours idle is listed without a process, and a message does not bring it
+# back. RESUME ONLY: a member already up is left alone, and one with no recorded conversation is refused, because
+# starting a new conversation is a decision. While the member's job record exists it is woken with
+# `claude respawn <id>`: the same session in place, with its saved launch flags, id and Remote Control row.
+_wake_rec(){   # short id of the member's job record, if its registered session still has one
+  local s; s="$(basename "$(reg_get "$1")" .jsonl)"; [ -n "$s" ] || return 0
+  python3 -I -c 'import json,sys
+j = json.load(open(sys.argv[1])); print(sys.argv[2][:8] if j.get("sessionId") == sys.argv[2] else "")' \
+    "$HOME/.claude/jobs/${s:0:8}/state.json" "$s" 2>/dev/null || true; }
+_wait_pid(){   # <short id> -> the pid the daemon lists for it, within 20 s
+  local i=0 p=""
+  while [ "$i" -lt 40 ]; do
+    _agents_load; p="$(_agents | awk -F'\t' -v s="$1" 'substr($2,1,8)==s && $3!="" {print $3; exit}')"
+    [ -n "$p" ] && break; /bin/sleep 0.5; i=$((i+1))
+  done
+  printf '%s' "$p"
+}
+if [ "$cmd" = wake ]; then
+  shift; _dry=0; _ks=()
+  for _a in "$@"; do case "$_a" in --dry-run) _dry=1 ;; -*) die "wake: unknown flag $_a" ;; *) _ks+=("$_a") ;; esac; done
+  [ ${#_ks[@]} -gt 0 ] || die "usage: fleet wake <key>... [--dry-run]"
+  _rc=0
+  for _k in "${_ks[@]}"; do
+    "$L/roster.sh" has "$_k" || { echo "$_k: not a roster member ($("$L/roster.sh" keys))" >&2; _rc=3; continue; }
+    _p="$("$0" "$_k" --print 2>&1)"
+    case "$_p" in
+      *"is up and reachable"*) echo "$_k: already up, nothing to do"; continue ;;
+      *"sessions are answering to"*) printf '%s: needs attention, so not touched:\n%s\n' "$_k" "$(printf '%s\n' "$_p" | grep -v '^$' | sed -n '1,6p' | sed 's/^/    /')" >&2; _rc=3; continue ;;
+      *": resume "*) ;;
+      *) printf '%s: no conversation to resume, so this would start a NEW session. Not done: start it yourself with `fleet %s`.\n' "$_k" "$_k" >&2; _rc=3; continue ;;
+    esac
+    _r="$(_wake_rec "$_k")"
+    if [ -n "$_r" ]; then
+      if [ "$_dry" = 1 ]; then echo "$_k: would respawn job $_r in place (same session id)"; continue; fi
+      if ! _o="$(claude respawn "$_r" 2>&1)"; then
+        printf '%s: `claude respawn %s` failed:\n%s\n' "$_k" "$_r" "$(printf '%s\n' "$_o" | grep -v '^$' | tail -5 | sed 's/^/    /')" >&2; _rc=3; continue
+      fi
+      # Done when the daemon lists that same session with a process. No fallback to a resume by path here: if the
+      # respawn is only slow, a resume would make the duplicate this exists to prevent.
+      _pid="$(_wait_pid "$_r")"
+      if [ -n "$_pid" ]; then echo "$_k: respawned job $_r in place, pid $_pid (same session id)"
+      else printf '%s: respawned job %s, but the daemon lists no process for it after 20s. Check `claude agents`.\n' "$_k" "$_r" >&2; _rc=3; fi
+      continue
+    fi
+    if [ "$_dry" = 1 ]; then echo "$_k: no job record left, so would resume by path"; continue; fi
+    _o="$("$0" "$_k" 2>&1)" || true
+    if printf '%s\n' "$_o" | grep -q '^started'; then printf '%s\n' "$_o" | grep -E '^started|^attach' | sed "s/^/$_k: /"
+    else printf '%s: did not start. fleet said:\n%s\n' "$_k" "$(printf '%s\n' "$_o" | grep -v '^$' | tail -8 | sed 's/^/    /')" >&2; _rc=3; fi
+  done
+  exit $_rc
+fi
+
+# ---- fleet up / fleet down --------------------------------------------------------------------
+if [ "$cmd" = up ] || [ "$cmd" = down ]; then
+  shift
+  _names=""; _flags=()
+  while [ $# -gt 0 ]; do case "$1" in -*) _flags+=("$1"); shift ;; *) _names="$_names $1"; shift ;; esac; done
+  [ -n "${_names// /}" ] || _names="$("$L/roster.sh" keys)"
+  [ -n "${_names// /}" ] || die "the roster has no member: edit $F/roster.tsv"
+  if [ "$cmd" = down ]; then
+    # `claude stop`, asked of the daemon, which owns the process; then check that the process really went away.
+    for n in $_names; do
+      "$L/roster.sh" has "$n" || { printf '  %-14s not a roster member\n' "$n"; continue; }
+      T="$("$L/roster.sh" get "$n" title)"
+      _row="$(_agents | awk -F'\t' -v n="$T" 'tolower($1)==tolower(n) && $3!=""')"
+      [ -n "$_row" ] || { printf '  %-14s not running\n' "$T"; continue; }
+      printf '%s\n' "$_row" | while IFS="$tab" read -r rn rid rpid rst rcwd; do
+        if [ "$rid" = "${CLAUDE_CODE_SESSION_ID:-}" ]; then printf '  %-14s SKIPPED: that is this session; stop it from outside\n' "$T"; continue; fi
+        printf '  %-14s claude stop %s ... ' "$T" "${rid:0:8}"
+        claude stop "$rid" >/dev/null 2>&1
+        i=0; while [ $i -lt 20 ]; do
+          _agents_load
+          _agents | awk -F'\t' -v id="$rid" '$2==id && $3!=""' | grep -q . || break
+          /bin/sleep 0.5; i=$((i+1))
+        done
+        if _agents | awk -F'\t' -v id="$rid" '$2==id && $3!=""' | grep -q .; then printf 'STILL RUNNING\n'; else printf 'stopped\n'; fi
+      done
+    done
+    printf '\nConversations are kept. `fleet <key>` resumes one.\n'
+    exit 0
+  fi
+  _started=""; _skipped=""; _failed=""
+  for n in $_names; do
+    out="$("$0" "$n" ${_flags[@]+"${_flags[@]}"} 2>&1)"; rc=$?
+    printf '%s\n' "$out" | sed "s/^/  /"
+    if [ "$rc" -ne 0 ]; then _failed="$_failed $n"
+    elif printf '%s' "$out" | grep -q 'up and reachable'; then _skipped="$_skipped $n"
+    else _started="$_started $n"; fi
+  done
+  printf '\n'
+  [ -n "$_started" ] && printf 'started:%s\n' "$_started"
+  [ -n "$_skipped" ] && printf 'already up:%s\n' "$_skipped"
+  [ -n "$_failed" ]  && printf 'FAILED:%s\n' "$_failed"
+  [ -z "$_failed" ]; exit $?
+fi
+
+# ---- fleet <key> ------------------------------------------------------------------------------
+name="$(printf '%s' "$cmd" | tr 'A-Z' 'a-z')"; shift
+fresh=0; print=0; restart=0; relaunch=0; wait_min=0; mode=bg; pass=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --fresh)  fresh=1; shift ;;
+    --here)   mode=here; shift ;;
+    --tab)    mode=tab; shift ;;
+    --bg|--background) mode=bg; shift ;;
+    --print)  print=1; shift ;;
+    --restart) restart=1; shift ;;
+    --relaunch) relaunch=1; shift ;;
+    --wait)   wait_min="${2:?--wait needs minutes}"; shift 2 ;;
+    *) pass+=("$1"); shift ;;
+  esac
+done
+case "$wait_min" in ''|*[!0-9]*) die "--wait takes whole minutes" ;; esac
+"$L/roster.sh" has "$name" || {
+  printf 'fleet: "%s" is not a roster member and not a command.\n  members: %s\n  commands: list up down wake waiting run feature runner compaction mod doctor (fleet --help)\n' \
+    "$name" "$("$L/roster.sh" keys)" >&2; exit 2; }
+Title="$("$L/roster.sh" get "$name" title)"
+home="$("$L/roster.sh" get "$name" home)"
+dirs=(); while IFS= read -r d; do [ -n "$d" ] && dirs+=("$d"); done <<EOF
+$("$L/roster.sh" get "$name" dirs)
+EOF
+
+# --- is it already up? ------------------------------------------------------------------------
+_hits="$(_agents | awk -F'\t' -v n="$Title" 'tolower($1)==tolower(n) && $3!=""')"
+_n=$(printf '%s' "$_hits" | grep -c . || true)
+if [ "${_n:-0}" -gt 1 ]; then
+  printf 'WARNING: %s sessions are answering to "%s":\n\n' "$_n" "$Title"
+  printf '%s\n' "$_hits" | while IFS="$tab" read -r n id pid st cwd; do printf '  id=%-10s pid=%-8s %-8s %s\n' "${id:0:8}" "$pid" "$st" "$cwd"; done
+  printf '\nA message by name is ambiguous while this is true. Stop the one you do not want (its conversation is kept):\n\n'
+  printf '%s\n' "$_hits" | while IFS="$tab" read -r n id pid st cwd; do printf '  claude stop %s\n' "${id:0:8}"; done
+  printf '\nNot guessing which for you.\n'
+  exit 1
+fi
+stopped_lid=""
+if [ "${_n:-0}" -eq 1 ]; then
+  lid=$(printf '%s' "$_hits" | cut -f2); lpid=$(printf '%s' "$_hits" | cut -f3)
+  lst=$(printf '%s' "$_hits" | cut -f4); lcwd=$(printf '%s' "$_hits" | cut -f5)
+  if [ "$restart" -eq 1 ]; then
+    # In place: `claude respawn` keeps the session id, the conversation and the launch flags it was first given.
+    # Only when it is between turns: session-ready.py reads the daemon's job record and the transcript's tail.
+    [ "$lid" != "${CLAUDE_CODE_SESSION_ID:-}" ] || die "$Title is the session running this command: restart it from a terminal"
+    waited=0
+    while :; do
+      rd="$("$L/session-ready.py" "$lid" "$lpid" 2>/dev/null)"; tempo="$(printf '%s' "$rd" | cut -f1)"; busy="$(printf '%s' "$rd" | cut -f2)"
+      case "$tempo" in idle|asked) [ "$busy" = "-" ] && break ;; blocked) break ;; esac
+      [ "$print" -eq 1 ] && break
+      [ "$waited" -lt $((wait_min * 60)) ] || break
+      printf '%s is busy (%s%s): waiting\n' "$Title" "${tempo:-?}" "$([ "$busy" != "-" ] && printf ', %s' "$busy")"; /bin/sleep 15; waited=$((waited + 15))
+    done
+    case "$tempo" in
+      blocked) printf '%s: a tool call is waiting on you (a permission prompt or a question). Not restarted: answer it first.\n' "$Title" >&2; exit 1 ;;
+      idle|asked) [ "$busy" = "-" ] || { printf '%s: still has work in flight (%s). Not restarted: --wait <minutes> waits for it.\n' "$Title" "$busy" >&2; exit 1; } ;;
+      *) printf '%s is mid-turn (%s). Not restarted: --wait <minutes> waits for it to go idle.\n' "$Title" "${tempo:-no job record}" >&2; exit 1 ;;
+    esac
+    printf 'fleet %s: respawn %s in place (%s)\n  claude respawn %s\n' "$name" "${lid:0:8}" "$tempo" "${lid:0:8}"
+    [ "$print" -eq 1 ] && exit 0
+    claude respawn "${lid:0:8}" >/dev/null 2>&1 || die "\`claude respawn ${lid:0:8}\` failed"
+    /bin/sleep 1; npid="$(_wait_pid "${lid:0:8}")"
+    [ -n "$npid" ] || die "respawned ${lid:0:8}, but the daemon lists no process for it after 20s. Check \`claude agents\`."
+    printf 'restarted %s: id %s, pid %s. It keeps the flags it was first launched with; --relaunch applies the roster as it is today.\n' "$Title" "${lid:0:8}" "$npid"
+    exit 0
+  fi
+  if [ "$relaunch" -eq 0 ]; then
+    printf '%s is up and reachable: id %s, pid %s, %s, in %s.\n' "$Title" "${lid:0:8}" "$lpid" "$lst" "$lcwd"
+    printf '  Nothing to do. Attach with `claude attach %s`, or cycle it with `fleet %s --restart`.\n' "${lid:0:8}" "$name"
+    exit 0
+  fi
+  [ "$lid" != "${CLAUDE_CODE_SESSION_ID:-}" ] || die "$Title is the session running this command: relaunch it from a terminal"
+  [ -n "$(reg_get "$name")" ] || [ "$fresh" -eq 1 ] || die "no transcript is recorded for $Title, so a relaunch would lose its conversation. Use --fresh if that is what you want."
+  if [ "$print" -eq 0 ]; then
+    # `claude stop`, not `kill`: the conversation is kept and the daemon knows the session ended.
+    printf 'stopping %s (id %s)...\n' "$Title" "${lid:0:8}"
+    claude stop "$lid" >/dev/null 2>&1 || claude stop "${lid:0:8}" >/dev/null 2>&1 || true
+    i=0
+    while [ "$i" -lt 20 ]; do
+      _agents_load
+      _agents | awk -F'\t' -v n="$Title" 'tolower($1)==tolower(n) && $3!=""' | grep -q . || break
+      /bin/sleep 0.5; i=$((i+1))
+    done
+    if _agents | awk -F'\t' -v n="$Title" 'tolower($1)==tolower(n) && $3!=""' | grep -q .; then
+      die "$Title is still running after \`claude stop ${lid:0:8}\`: refusing to start a duplicate"
+    fi
+    printf 'stopped.\n\n'; stopped_lid="$lid"
+  fi
+elif [ "$restart" -eq 1 ]; then
+  die "$Title is not up, so there is nothing to restart: \`fleet $name\` starts it, \`fleet wake $name\` brings a sleeping one back"
+fi
+
+# --- the launch --------------------------------------------------------------------------------
+flags=(--name "$Title")
+pm="$(conf permission_mode)"
+case "$pm" in
+  "") ;;
+  default|acceptEdits|auto|plan|dontAsk) flags+=(--permission-mode "$pm") ;;
+  *) printf 'note: permission_mode "%s" in config.json is not one this launcher passes (default, acceptEdits, auto, plan, dontAsk): left out.\n' "$pm" >&2 ;;
+esac
+model="$("$L/roster.sh" get "$name" model)"; [ -n "$model" ] && flags+=(--model "$model")
+effort="$("$L/roster.sh" get "$name" effort)"; [ -n "$effort" ] && flags+=(--effort "$effort")
+for d in ${dirs[@]+"${dirs[@]}"}; do
+  if [ -d "$d" ]; then flags+=(--add-dir "$d"); else printf 'note: %s is on the roster line but is not a folder here: left out.\n' "$d" >&2; fi
+done
+# The kit's mod loads by launch flag. The mod reads its own switches at every event, so it is passed even when
+# every feature is off today.
+if [ -f "$F/mod/.claude-plugin/plugin.json" ]; then
+  if _ver_ok; then flags+=(--plugin-dir "$F/mod")
+  else printf 'note: this Claude Code is older than 2.1.287: launching without the kit'"'"'s mod.\n' >&2; fi
+fi
+
+prev="$(reg_get "$name")"
+if [ "$fresh" -eq 0 ] && [ -n "$prev" ] && [ -f "$prev" ]; then
+  # Resume keeps the conversation and the memory the session was created with. A member always resumes from
+  # its roster home: memory follows the launch dir.
+  [ "$print" -eq 1 ] || { mkdir -p "$home" && cd "$home"; } || die "cannot enter $home"
+  set -- --resume "$prev" "${flags[@]}" ${pass[@]+"${pass[@]}"}
+  where="resume $(basename "$prev") from $home"
+else
+  if [ "$print" -eq 0 ]; then          # --print shows the launch; it must not create the home
+    mkdir -p "$home" || die "cannot create $home"
+    if [ ! -f "$home/CLAUDE.md" ]; then
+      printf '# %s\n\nYou are **%s** (roster key `%s`), one session of a fleet of Claude Code sessions that work for the same person.\nThe rules every member follows are in the `CLAUDE.md` of the folder above this one; they load with this file.\nNotes that belong to this role alone go below.\n' \
+        "$Title" "$Title" "$name" > "$home/CLAUDE.md"
+    fi
+    cd "$home" || die "cannot enter $home"
+  fi
+  set -- "${flags[@]}" ${pass[@]+"${pass[@]}"}
+  where="fresh in $home"
+  [ -n "$prev" ] && [ ! -f "$prev" ] && printf 'note: the registry pointed at a transcript that no longer exists: starting fresh.\n' >&2
+fi
+
+printf 'fleet %s: %s\n  claude --bg %s\n\n' "$name" "$where" "$*"
+[ "$print" -eq 1 ] && exit 0
+
+# Started --bg and then attached: a plain `claude` in a terminal never registers with the daemon, so nothing
+# could list it, wake it or message it.
+bgid="$(claude --bg "$@" 2>&1 | tr -d '\r' | grep -oE '[0-9a-f]{6,}' | head -1)"
+if [ -z "$bgid" ]; then
+  printf 'fleet: could not start a background session for %s.\n  tried: claude --bg %s\n' "$Title" "$*" >&2
+  exit 1
+fi
+printf 'started %s in the background: id %s\n' "$Title" "$bgid"
+if [ "$fresh" -eq 0 ] && [ -n "$prev" ] && [ -f "$prev" ]; then reg_put "$name" "$prev" "$PWD"; else reg_put "$name" "" "$PWD"; fi
+if [ -n "$stopped_lid" ] && [ "${stopped_lid:0:8}" != "${bgid:0:8}" ]; then
+  printf 'The job it replaced (%s) is stopped, not removed. If `fleet list` or `claude agents` shows %s twice: claude rm %s\n' "${stopped_lid:0:8}" "$Title" "${stopped_lid:0:8}"
+fi
+
+case "$mode" in
+  bg)   printf 'attach it with: claude attach %s\n' "$bgid"; exit 0 ;;
+  here) exec claude attach "$bgid" ;;
+esac
+
+# --- an iTerm2 tab ------------------------------------------------------------------------------
+# AppleScript strings are built by escaping, not by interpolation: a path with a quote or a backslash in it would
+# otherwise close the string early and the rest would run as AppleScript.
+esc(){ printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+q(){ printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+line="cd $(q "$PWD") && exec claude attach $(q "$bgid")"
+if ! osascript -e 'tell application "iTerm" to get version' >/dev/null 2>&1; then
+  printf 'fleet: iTerm2 is not available to AppleScript: attaching here instead.\n' >&2
+  exec claude attach "$bgid"
+fi
+osascript <<OSA || { printf 'fleet: could not open an iTerm2 tab: attaching here instead.\n' >&2; exec claude attach "$bgid"; }
+tell application "iTerm"
+  activate
+  if (count of windows) = 0 then
+    create window with default profile
+  else
+    tell current window to create tab with default profile
+  end if
+  tell current session of current window
+    set name to "$(esc "$Title")"
+    write text "$(esc "$line")"
+  end tell
+end tell
+OSA
+printf 'opened an iTerm2 tab attached to %s (id %s) in %s\n' "$Title" "$bgid" "$PWD"

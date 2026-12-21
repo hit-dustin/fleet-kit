@@ -1,0 +1,18 @@
+# roster.tsv: who is in your fleet. One member a line. Lines that start with # are skipped.
+#
+# The six fields are separated by a TAB (two or more spaces also work):
+#
+#   key     the short name you type: `fleet api`. Lower-case letters, digits and dashes; 2 to 31 characters.
+#   title   the session's name in `claude agents` and in the Claude app. A session is found by its title,
+#           so no two members share one, and you do not rename a member's session by hand.
+#   home    the folder the session starts in. Its memory and its own CLAUDE.md live there.  - = <homes>/<key>
+#   dirs    more folders it may read and write, comma-separated: its repositories.            - = none
+#   model   a model for this member (an alias such as `opus` or `sonnet`, or a full model id). - = your default
+#   effort  low, medium, high, xhigh or max.                                                   - = your default
+#
+# key	title	home	dirs	model	effort
+#
+# Take the # off an example, or write your own lines below:
+#lead	Lead	-	-	-	-
+#api	API	-	~/code/api	-	-
+#web	Web	-	~/code/web,~/code/design-system	sonnet	-
