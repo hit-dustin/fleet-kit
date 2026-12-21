@@ -16,14 +16,14 @@ KIT="$(cd "$(dirname "$0")/.." && pwd)"
 # carries the pin on to what it runs. tools/update-sums.sh rewrites it.
 # SUMS-BEGIN
 SUMS='
-d6eb54c8bf2fa323e4c70dd5bd1f9c5575e6a609e045f379a80f474a704b015e  install.sh
-2896f5e994ba8ef9859de607e9c8ac020b85b429c7094458b167920301f0dd1a  bin/fleet
+2c77d9eeb4366c9982c1d711eda1d86e64b2aec06b1eed350388063b7c0a8b1a  install.sh
+6753934bcc8cfbdb7f3bc57f9456d2f0bb5dcb2423760e4090e90c3314596f43  bin/fleet
 384cda88fc04e95fc473d428b4b558b6b93ba4eff6e91ea4acfe4084dd5245bc  lib/runner.py
 8221a32d0a4e45aa59627e2e166f1726a4b4490b9450ed40dca352ccc21e1c11  lib/waiting.py
 9b6547d867cc1826ed8e6dce04e0f415eaff5f4da401d8209d7f6f63435b9764  lib/roster.sh
 ccdf44d85b31200d13bda9a4ca47fc00a6d8f335eebb3ec8b01dea4eb0a3cfb0  lib/conf.py
 9464d400cf333eb9860843ccc01225fcbb95dbbc419845ac2ad905c21b26591b  templates/roster.tsv
-2f5c46a3e78594fc77944b650579e4b72a1b542d906fa7fba06260f28b621223  templates/config.json
+df9e1c2ef11e8dbdefe50949526c172badfbf90c132a8446345e504e0731c1e4  templates/config.json
 7192490d5167acf63524691713d1e9441e036b23d04ef005e341a0a859d799f7  templates/CLAUDE.md
 495dbcd5943ecb60dc535dc360072f8545cc5c5489a7f0578d3cfaaccd19d4fa  templates/settings-runner.json
 '

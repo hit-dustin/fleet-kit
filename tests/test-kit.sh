@@ -8,7 +8,7 @@ KIT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(cd "$(mktemp -d)" && pwd -P)" || exit 1
 export HOME="$TMP/home"; mkdir -p "$HOME"
 export FAKE="$TMP/fake"; mkdir -p "$FAKE" "$TMP/bin"
-unset CLAUDE_CODE_SESSION_ID CLAUDECODE
+unset CLAUDE_CODE_SESSION_ID CLAUDECODE AWS_PROFILE AWS_SSO_LOGIN_PROFILE AWS_CONFIG_FILE
 T="$HOME/.claude/fleet-kit"; FL="$T/bin/fleet"
 
 # ---- the stand-in claude ------------------------------------------------------------------------
@@ -110,6 +110,7 @@ ver="$(cat "$T/KIT" 2>/dev/null)"
 has "install: says where" "$out" "installed at $T"
 yes "install: the launcher, the helpers and the mod are there" '[ -x "$FL" ] && [ -x "$T/lib/roster.sh" ] && [ -f "$T/lib/waiting.py" ] && [ -f "$T/lib/session-ready.py" ] && [ -f "$T/lib/conf.py" ] && [ -f "$T/mod/.claude-plugin/plugin.json" ] && [ -f "$T/mod/hooks/register.ts" ]'
 yes "install: no runner on disk by default" '[ ! -e "$T/lib/runner.py" ]'
+yes "install: no AWS login skill on disk by default" '[ ! -e "$T/skills" ] && [ ! -e "$T/mod/skills" ]'
 eq "install: default features" "$(tr '\n' ' ' < "$T/features")" "queue compaction "
 yes "install: KIT carries the mod's version" '[ -n "$ver" ] && grep -q "\"version\": \"$ver\"" "$T/mod/.claude-plugin/plugin.json"'
 yes "install: config.json is JSON" 'python3 -I -c "import json,sys; json.load(open(sys.argv[1]))" "$T/config.json"'
@@ -405,6 +406,38 @@ out="$("$FL" doctor 2>&1)"; rc=$?
 yes "doctor: two members with one title is a FAIL, exit 1" '[ "$rc" = 1 ] && case "$out" in *"share a title"*) true ;; *) false ;; esac'
 out="$(FAKE_VERSION=2.1.100 "$FL" doctor 2>&1)"
 has "doctor: an old Claude Code is a warning" "$out" "older than 2.1.287"
+
+echo "# the AWS login skill"
+printf '#!/bin/sh\n[ "$1" = --version ] && { echo "aws-cli/${FAKE_AWS:-2.34.5} Python/3.13.11 Darwin/25.6.0 exe/arm64"; exit 0; }\nexit 64\n' > "$TMP/bin/aws"
+printf '#!/bin/sh\nexit 0\n' > "$TMP/bin/open"; chmod 755 "$TMP/bin/aws" "$TMP/bin/open"
+out="$("$FL" feature on aws-login 2>&1)"; rc=$?
+yes "feature on aws-login: refused while it is not installed" '[ "$rc" = 1 ] && ! grep -qx aws-login "$T/features"'
+has "feature: says how to install it" "$("$FL" feature 2>&1)" "not installed: install.sh --with aws-login"
+out="$(bash "$KIT/install.sh" --with aws-login 2>&1)"; rc=$?
+eq "--with aws-login: exit 0" "$rc" 0
+yes "--with aws-login: the skill's source and the copy the mod loads are there" '[ -f "$T/skills/aws-sso-login/SKILL.md" ] && [ -f "$T/mod/skills/aws-sso-login/SKILL.md" ] && [ -f "$T/mod/skills/aws-sso-login/scripts/sso-login.py" ]'
+yes "--with aws-login: added to the features" 'grep -qx aws-login "$T/features" && grep -qx queue "$T/features"'
+has "--with aws-login: the prerequisites are said" "$out" "AWS CLI 2.22.0 or later"
+has "--with aws-login: and the one login by hand" "$out" "one login by hand"
+out="$("$FL" doctor 2>&1)"
+has "doctor: no profile set is a warning" "$out" "aws-login is not ready"
+has "doctor: and says where to set one" "$out" "aws_sso_profile"
+mkdir -p "$HOME/.aws"; printf '[sso-session corp]\nsso_start_url = https://example.awsapps.com/start\nsso_region = us-east-1\n\n[profile main-sso]\nsso_session = corp\nsso_account_id = 111122223333\nsso_role_name = Dev\n' > "$HOME/.aws/config"
+python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["aws_sso_profile"]="main-sso"; json.dump(d, open(p,"w"))' "$T/config.json"
+out="$("$FL" doctor 2>&1)"
+has "doctor: with a profile set, names it and the CLI version" "$out" "ok    aws-login: main-sso (from aws_sso_profile in ~/.claude/fleet-kit/config.json), AWS CLI 2.34.5"
+has "doctor: says what it did not test" "$out" "not tested here: the one login by hand"
+out="$(FAKE_AWS=2.11.0 "$FL" doctor 2>&1)"
+has "doctor: an AWS CLI that is too old is a warning" "$out" "too old"
+has "feature: shows the profile" "$("$FL" feature 2>&1)" "profile: main-sso"
+"$FL" feature off aws-login >/dev/null 2>&1
+yes "feature off aws-login: the mod's copy goes, the source stays" '[ ! -e "$T/mod/skills/aws-sso-login" ] && [ -d "$T/skills/aws-sso-login" ] && ! grep -qx aws-login "$T/features"'
+"$FL" feature on aws-login >/dev/null 2>&1
+yes "feature on aws-login: the mod's copy is back" '[ -f "$T/mod/skills/aws-sso-login/SKILL.md" ] && grep -qx aws-login "$T/features"'
+bash "$KIT/install.sh" >/dev/null 2>&1
+yes "re-install: the skill stays when it was chosen" '[ -f "$T/mod/skills/aws-sso-login/SKILL.md" ] && grep -qx aws-login "$T/features"'
+bash "$KIT/install.sh" --without aws-login >/dev/null 2>&1
+yes "--without aws-login: both copies are gone" '[ ! -e "$T/skills/aws-sso-login" ] && [ ! -e "$T/mod/skills/aws-sso-login" ] && ! grep -qx aws-login "$T/features"'
 
 echo "# help"
 has "--help: the launcher's own" "$("$FL" --help 2>&1)" "fleet <key> --restart"

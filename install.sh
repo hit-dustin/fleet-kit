@@ -3,8 +3,9 @@
 #
 #   ./install.sh                        the queue and idle compaction (compaction starts in shadow: it only measures)
 #   ./install.sh --with runner          ...and the runner: /fleet-run executes queued commands (it starts in shadow too)
+#   ./install.sh --with aws-login       ...and a skill that lets a session renew an AWS SSO login (see the README first)
 #   ./install.sh --without compaction   leave a feature out
-#   ./install.sh --features queue       exactly these, comma-separated: queue, runner, compaction (or `none`)
+#   ./install.sh --features queue       exactly these, comma-separated: queue, runner, compaction, aws-login (or `none`)
 #   ./install.sh --owner "Ada"          your name as your sessions will read it (first install only)
 #   ./install.sh --no-link              do not link ~/.local/bin/fleet
 #   ./install.sh --print-settings       print the runner's deny rules for your Claude Code settings, and exit
@@ -34,13 +35,13 @@ while [ $# -gt 0 ]; do
     --owner)    owner="${2:?--owner needs a name}"; shift 2 ;;
     --no-link)  link=0; shift ;;
     --print-settings) deny_rules; exit 0 ;;
-    -h|--help)  sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)  sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option $1 (see --help)" ;;
   esac
 done
 [ "$exact" = none ] && exact=""
 for f in $with $without $exact; do
-  case "$f" in queue|runner|compaction) ;; *) die "no feature called '$f': queue, runner, compaction" ;; esac
+  case "$f" in queue|runner|compaction|aws-login) ;; *) die "no feature called '$f': queue, runner, compaction, aws-login" ;; esac
 done
 if [ -n "$owner" ]; then
   printf '%s' "$owner" | python3 -I -c 'import re,sys; sys.exit(0 if re.fullmatch(r"[^\n\r\t`]{1,60}", sys.stdin.read()) else 1)' \
@@ -54,7 +55,7 @@ fi
 
 # --- which features -----------------------------------------------------------------------------
 if [ "$exact_set" = 1 ]; then feats="$exact"
-elif [ -f "$T/features" ]; then feats="$(grep -x -e queue -e runner -e compaction "$T/features" | tr '\n' ' ' || true)"
+elif [ -f "$T/features" ]; then feats="$(grep -x -e queue -e runner -e compaction -e aws-login "$T/features" | tr '\n' ' ' || true)"
 else feats="queue compaction"; fi
 for f in $with; do case " $feats " in *" $f "*) ;; *) feats="$feats $f" ;; esac; done
 for f in $without; do feats="$(printf '%s\n' $feats | grep -vx "$f" | tr '\n' ' ' || true)"; done
@@ -74,6 +75,14 @@ chmod 755 "$T/bin/fleet" "$T/lib/conf.py" "$T/lib/roster.sh" "$T/lib/session-rea
 if has runner; then cp "$SRC/lib/runner.py" "$T/lib/runner.py"; chmod 755 "$T/lib/runner.py"
 else rm -f "$T/lib/runner.py"; fi
 cp -R "$SRC/mod/." "$T/mod/"
+# The AWS login skill too: its source under skills/, and the copy the mod loads (`fleet feature off aws-login`
+# removes only that copy).
+rm -rf "${T:?}/skills/aws-sso-login" "${T:?}/mod/skills/aws-sso-login"
+if has aws-login; then
+  mkdir -p "$T/skills" "$T/mod/skills"
+  cp -R "$SRC/skills/aws-sso-login" "$T/skills/aws-sso-login"
+  cp -R "$SRC/skills/aws-sso-login" "$T/mod/skills/aws-sso-login"
+fi
 cp "$SRC/templates/roster.tsv" "$SRC/templates/config.json" "$SRC/templates/CLAUDE.md" "$SRC/templates/settings-runner.json" "$T/templates/"
 [ -f "$SRC/README.md" ] && cp "$SRC/README.md" "$T/README.md"
 printf '%s\n' "$ver" > "$T/KIT"
@@ -92,7 +101,7 @@ elif [ -n "$owner" ]; then
   echo "note: config.json is already there, so --owner was not written. Set \"owner\" in $T/config.json."
 fi
 if [ ! -f "$T/features" ] || [ "$changed_features" = 1 ]; then
-  : > "$T/features.new"; for f in queue runner compaction; do if has "$f"; then echo "$f" >> "$T/features.new"; fi; done
+  : > "$T/features.new"; for f in queue runner compaction aws-login; do if has "$f"; then echo "$f" >> "$T/features.new"; fi; done
   mv "$T/features.new" "$T/features"
 fi
 
@@ -150,6 +159,15 @@ Next:
 EOF
 if has compaction; then
   echo "     fleet compaction live       idle compaction is in shadow (it measures and compacts nothing) until you say this"
+fi
+if has aws-login; then
+  cat <<EOF
+
+THE AWS LOGIN SKILL is installed: a session can renew an AWS SSO login by itself while your browser stays signed in.
+Before it can work: AWS CLI 2.22.0 or later; a profile made with \`aws configure sso\`; and one login by hand
+(aws sso login --profile <profile>: sign in, then click Allow). Put the profile's name in "aws_sso_profile" in
+$T/config.json, then run \`fleet doctor\`. What it cannot do is in the README, under "AWS login".
+EOF
 fi
 if has runner; then
   cat <<EOF

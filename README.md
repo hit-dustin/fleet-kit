@@ -13,6 +13,8 @@ and a folder of its own, all working for you. This kit gives you the parts that 
 - **Idle compaction**: a long session that sits idle is summarised just before its prompt cache expires, so the
   next wake does not pay to re-read everything.
 - **Starter rules**: a short `CLAUDE.md` every member reads, about how members treat each other and you.
+- **An AWS login skill** (optional): lets a session renew an AWS SSO login without you while your browser stays
+  signed in.
 
 Each part is a feature you can leave out. Nothing here is tied to a particular project.
 
@@ -27,6 +29,7 @@ Each part is a feature you can leave out. Nothing here is tied to a particular p
 
     ./install.sh                         # the queue and idle compaction
     ./install.sh --with runner           # ...and the runner (see "The runner" before you choose it)
+    ./install.sh --with aws-login        # ...and the AWS login skill (see "AWS login")
     ./install.sh --without compaction    # leave a feature out
     ./install.sh --owner "Your Name"     # how your sessions will refer to you
 
@@ -181,16 +184,61 @@ A compaction replaces the conversation with a summary. The starter rules tell se
 outlast a conversation when it happens. Whether this saves you money depends on how long your sessions idle and
 how large their contexts get: measure in shadow first.
 
+## AWS login (optional)
+
+`./install.sh --with aws-login` gives every member a skill, `aws-sso-login`. When an AWS call fails because the
+IAM Identity Center (SSO) sign-in has lapsed, a session can renew it by itself instead of stopping to ask you.
+
+It runs one script. The script first checks whether the profile can get credentials. Only if it cannot, it runs
+plain `aws sso login` with a bounded wait, and reports either that the profile works again or that a person is
+needed, and why. It never uses a device code and it prints no token.
+
+**Before it can work** (`fleet doctor` checks the first three):
+
+- AWS CLI 2.22.0 or later. Older versions sign in with a device code, which needs you every time.
+- A profile made with `aws configure sso`. Put its name in `aws_sso_profile` in `config.json`. A role profile
+  that has such a profile as its `source_profile` works too.
+- A desktop session on the same machine: the login goes through your default browser and back to a local port.
+- One login by hand: `aws sso login --profile <profile>`, sign in, pass MFA, click Allow. The unattended
+  path reuses that sign-in and that consent.
+
+**What it cannot do:**
+
+- It renews a sign-in you made. It does not sign in for you, pass MFA, or get past a policy that asks for a
+  fresh sign-in. When your browser's sign-in to the AWS access portal ends, the next login gets no answer and
+  the script says a person is needed.
+- How long that browser sign-in lasts is your organization's setting. AWS's default is 8 hours; an
+  administrator can set 15 minutes to 90 days, and an external identity provider can end it sooner. With the
+  default you sign in by hand about once a working day.
+- It works only for IAM Identity Center profiles: not static keys, `credential_process` or other SAML tools.
+- No SSH-only hosts, containers or CI: the browser and the script must be on one machine.
+- It opens or reuses a browser tab for a moment at each login. If your default browser is not the one signed in
+  to the access portal, it gets no answer.
+- It cannot tell an ended sign-in from missing consent: both are a tab that opened and nothing coming back.
+- If the machine sleeps during an attempt the result means nothing; the script says so and is run once more.
+- A session asks your permission to run the script unless your Claude Code settings allow it. That is your
+  choice; the kit does not change it.
+- Tested against a stand-in `aws` (`bash tests/test-aws-login.sh`). The path it follows was measured on one Mac
+  against one organization. Linux is untried.
+
+**Think before you install it.** With it, a session can keep your AWS access alive with nobody at the keyboard
+for as long as your browser stays signed in. If you want every renewal to pass through your hands, leave it out.
+
+To try it yourself: `python3 ~/.claude/fleet-kit/skills/aws-sso-login/scripts/sso-login.py --check`, and
+`--explain` to see which profile it would use. To have the skill in sessions the launcher did not start, copy
+`~/.claude/fleet-kit/skills/aws-sso-login` into `~/.claude/skills/`.
+
 ## Files
 
     ~/.claude/fleet-kit/
       roster.tsv          who is in the fleet                         yours
-      config.json         owner, tz, homes, permission_mode, page_url yours
+      config.json         owner, tz, homes, permission_mode, page_url, aws_sso_profile   yours
       features            one feature a line                          fleet feature on|off
       sessions.tsv        each member's transcript and launch folder  the launcher's
       state/              the queue, the mode switches, compaction's ledger
       log/                mod.log, runner.log
       bin/ lib/ mod/      the code; install.sh replaces these
+      skills/             the AWS login skill, when you chose it
 
 `config.json`: `owner` is the name your sessions read in the mod's messages; `tz` an IANA zone for times shown
 to you (the queue stores UTC); `homes` the folder that holds the members' homes; `page_url` an `https` link the
@@ -209,6 +257,7 @@ anything that reads a particular project. The rules file is a starting set, not 
     claude plugin validate mod        # the mod's manifest and hooks
     claude plugin test mod            # the mod's tests
     bash tests/test-kit.sh            # installer, roster, launcher, queue: throwaway home, a stand-in claude
+    bash tests/test-aws-login.sh      # the AWS login script: a stand-in aws, no real login
     bash tests/test-runner.sh         # the runner; run it yourself, not from a session
 
 After changing a file the runner test executes, `bash tools/update-sums.sh` rewrites the checksums at its top.

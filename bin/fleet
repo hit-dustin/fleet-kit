@@ -15,7 +15,7 @@
 #   fleet wake <key>...        bring back a member whose process has exited; never starts a new conversation
 #   fleet waiting ...          the queue of what is waiting on you (feature: queue; `fleet waiting --help`)
 #   fleet run <id>...          run queue items by id in this terminal (feature: runner)
-#   fleet feature [on|off <name>]             what is switched on: queue, runner, compaction
+#   fleet feature [on|off <name>]             what is switched on: queue, runner, compaction, aws-login
 #   fleet runner [shadow|live|off]            the runner's mode; alone, show it
 #   fleet compaction [shadow|live [key...]|off]   idle compaction's mode; alone, show it
 #   fleet mod [on|off]         the kit's mod as a whole; alone, show it
@@ -62,23 +62,30 @@ if [ "$cmd" = feature ]; then
   sub="${2:-list}"; name="${3:-}"
   case "$sub" in
     list)
-      for f in queue runner compaction; do
+      for f in queue runner compaction aws-login; do
         st=off; has_feature "$f" && st=on; extra=""
         case "$f" in
           runner) if [ -f "$L/runner.py" ]; then extra="   mode: $(mode_of "$F/state/runner-mode")"; else extra="   (not installed: install.sh --with runner)"; fi ;;
           compaction) extra="   mode: $(mode_of "$F/state/compaction-mode")" ;;
+          aws-login) if [ ! -d "$F/skills/aws-sso-login" ]; then extra="   (not installed: install.sh --with aws-login)"
+                     elif [ "$st" = on ]; then extra="   profile: $(conf aws_sso_profile '(none set: aws_sso_profile in config.json)')"; fi ;;
         esac
         printf '  %-11s %-3s%s\n' "$f" "$st" "$extra"
       done
       [ "$(mode_of "$F/state/mod-mode")" = off ] && echo "  the mod as a whole is OFF (fleet mod on)"
-      echo "A session picks up a change at its next event; the four /fleet-... commands appear or go at its next start." ;;
+      echo "A session picks up a change at its next event; the four /fleet-... commands and the AWS login skill appear or go at its next start." ;;
     on|off)
-      case "$name" in queue|runner|compaction) ;; *) die "feature on|off takes queue, runner or compaction" ;; esac
+      case "$name" in queue|runner|compaction|aws-login) ;; *) die "feature on|off takes queue, runner, compaction or aws-login" ;; esac
       touch "$F/features"
       if [ "$sub" = on ]; then
         if [ "$name" = runner ]; then
           [ -f "$L/runner.py" ] || die "the runner is not installed: run the kit's install.sh --with runner first"
           has_feature queue || die "the runner needs the queue: fleet feature on queue"
+        fi
+        if [ "$name" = aws-login ]; then
+          [ -d "$F/skills/aws-sso-login" ] || die "the AWS login skill is not installed: run the kit's install.sh --with aws-login first"
+          mkdir -p "$F/mod/skills"; rm -rf "${F:?}/mod/skills/aws-sso-login"
+          cp -R "$F/skills/aws-sso-login" "$F/mod/skills/aws-sso-login" || die "could not copy the skill into the mod"
         fi
         has_feature "$name" || echo "$name" >> "$F/features"
         echo "$name: on"
@@ -87,6 +94,7 @@ if [ "$cmd" = feature ]; then
         tmp="$(mktemp "$F/features.XXXXXX")" || exit 1
         if [ "$name" = queue ]; then grep -vx -e queue -e runner "$F/features" > "$tmp"; else grep -vx "$name" "$F/features" > "$tmp"; fi
         mv "$tmp" "$F/features"; echo "$name: off"
+        [ "$name" = aws-login ] && rm -rf "${F:?}/mod/skills/aws-sso-login"
         [ "$name" = queue ] && echo "runner: off too (it needs the queue)"
       fi ;;
     *) die "usage: fleet feature [list | on <name> | off <name>]" ;;
@@ -233,6 +241,17 @@ print(" ".join(seen))' 2>/dev/null)"
     *) warn "$HOME/.local/bin is not on PATH: call $F/bin/fleet, or add it" ;; esac
   "$0" feature list | grep '^  '
   if has_feature queue && [ ! -f "$L/waiting.py" ]; then fail "the queue feature is on but lib/waiting.py is missing"; fi
+  if has_feature aws-login; then
+    sk="$F/mod/skills/aws-sso-login/scripts/sso-login.py"
+    if [ ! -f "$sk" ]; then fail "aws-login is on but the skill is not in the mod: fleet feature on aws-login"
+    else
+      # No network and no login: which profile it would use, the CLI's version, and whether a URL can be opened.
+      ex="$(python3 -I "$sk" --explain 2>&1)"
+      if [ $? -eq 0 ]; then ok "aws-login: $(printf '%s\n' "$ex" | sed -n 1p | sed 's/^profile  *//'), AWS CLI $(printf '%s\n' "$ex" | sed -n 2p | sed 's/^aws cli  *//')"
+      else warn "aws-login is not ready:"; printf '%s\n' "$ex" | sed 's/^/          /'; fi
+      echo "          (not tested here: the one login by hand it needs first, aws sso login --profile <profile>)"
+    fi
+  fi
   if [ -f "$L/runner.py" ]; then
     # The deny rules that keep a session's own Bash tool off the runner. Only `permissions.deny` is read.
     miss="$(python3 -I - "$HOME" "$HOME/.claude/settings.json" "$F/templates/settings-runner.json" <<'PY'
