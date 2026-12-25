@@ -17,7 +17,7 @@ KIT="$(cd "$(dirname "$0")/.." && pwd)"
 # SUMS-BEGIN
 SUMS='
 2c77d9eeb4366c9982c1d711eda1d86e64b2aec06b1eed350388063b7c0a8b1a  install.sh
-6753934bcc8cfbdb7f3bc57f9456d2f0bb5dcb2423760e4090e90c3314596f43  bin/fleet
+4804d67190213efe1c53e723890bda057516f77e6a32eb698c61d7f7d11f62c7  bin/fleet
 384cda88fc04e95fc473d428b4b558b6b93ba4eff6e91ea4acfe4084dd5245bc  lib/runner.py
 8221a32d0a4e45aa59627e2e166f1726a4b4490b9450ed40dca352ccc21e1c11  lib/waiting.py
 9b6547d867cc1826ed8e6dce04e0f415eaff5f4da401d8209d7f6f63435b9764  lib/roster.sh

@@ -290,6 +290,15 @@ yes "--restart with a tool call waiting on you is refused" '[ "$rc" = 1 ] && [ "
 out="$(CLAUDE_CODE_SESSION_ID="$sid_api" "$FL" api --restart 2>&1)"; rc=$?
 yes "a session cannot restart itself" '[ "$rc" = 1 ] && case "$out" in *"is the session running this command"*) true ;; *) false ;; esac'
 fk tempo a0000001 idle
+# a session that has had no turn since it was resumed has no file under its own id
+mv "$HOME/.claude/projects/-fake/$sid_api.jsonl" "$TMP/held.jsonl"; n_re="$(calls respawn)"
+out="$("$FL" api --restart 2>&1)"; rc=$?
+yes "--restart before the first turn is refused: it would come back empty" '[ "$rc" = 1 ] && [ "$(calls respawn)" = "$n_re" ] && case "$out" in *"no turn since it was started"*"--relaunch"*) true ;; *) false ;; esac'
+out="$("$FL" api --restart --print 2>&1)"; rc=$?
+yes "...and --print says the same, not a respawn" '[ "$rc" = 1 ] && case "$out" in *"claude respawn"*) false ;; *"no turn since it was started"*) true ;; *) false ;; esac'
+mv "$TMP/held.jsonl" "$HOME/.claude/projects/-fake/$sid_api.jsonl"
+out="$("$FL" api --restart 2>&1)"; rc=$?
+yes "...and goes ahead once the file is there" '[ "$rc" = 0 ] && [ "$(calls respawn)" = $((n_re + 1)) ]'
 out="$("$FL" api --relaunch --print 2>&1)"; rc=$?
 yes "--relaunch --print: stops nothing" '[ "$rc" = 0 ] && [ "$(calls stop)" = 3 ]'
 n_bg="$(calls bg)"

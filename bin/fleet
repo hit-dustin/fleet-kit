@@ -454,6 +454,11 @@ if [ "${_n:-0}" -eq 1 ]; then
     # In place: `claude respawn` keeps the session id, the conversation and the launch flags it was first given.
     # Only when it is between turns: session-ready.py reads the daemon's job record and the transcript's tail.
     [ "$lid" != "${CLAUDE_CODE_SESSION_ID:-}" ] || die "$Title is the session running this command: restart it from a terminal"
+    # A session resumed from another transcript writes a file under its own id only at its first turn. A respawn
+    # reads that file, so before the first turn it would come back with an empty conversation.
+    if [ -z "$(ls "$HOME/.claude/projects/"*/"$lid.jsonl" 2>/dev/null | head -1)" ]; then
+      printf '%s has had no turn since it was started, so it has no conversation file of its own yet and a restart in place would bring it back empty. Not restarted: send it a message first, or use --relaunch, which resumes the conversation on record.\n' "$Title" >&2; exit 1
+    fi
     waited=0
     while :; do
       rd="$("$L/session-ready.py" "$lid" "$lpid" 2>/dev/null)"; tempo="$(printf '%s' "$rd" | cut -f1)"; busy="$(printf '%s' "$rd" | cut -f2)"
