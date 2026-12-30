@@ -82,6 +82,9 @@ Things that are worth knowing before they surprise you:
 - **Restart and relaunch differ.** `--restart` keeps the session id, the conversation and the flags the session
   was first launched with. A roster change (a new folder, another model) reaches a live member only through
   `--relaunch`, which stops it and resumes the conversation under a new job.
+- **Give a member a turn after a relaunch.** Claude Code writes the new job's conversation file at its first turn.
+  Until then a respawn brings it back empty, so `--restart` refuses. If the member goes to sleep before that turn,
+  bring it back with `fleet wake <key>`, which goes by the conversation on record, not from the agents view.
 - **A sleeping member is not a stopped one.** After hours idle the daemon lets a session's process exit and still
   lists it. A message does not wake it; `fleet wake <key>` does.
 - **A session cannot restart itself**, and the launcher will not restart one that is mid-turn, has work in
